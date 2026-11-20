@@ -15,6 +15,10 @@ launcher.log
 build/
 dist/
 *.spec
+
+# release artifacts stay out of git (uploaded to GitHub Releases instead)
+CioNote-v*.zip
+CioNote-v*/
 CioNote.exe
 
 # ---- 本地笔记库 / 草稿 ----
