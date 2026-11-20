@@ -210,6 +210,7 @@ I18N = {
         "edit_delete_line": "Delete Line (Ctrl+D)",
         "edit_toggle_lang": "ENG-中文",
         "view_quick_switch": "Quick Switch Note (Ctrl+P)",
+        "menu_toggle_sidebars": "Toggle Sidebars (Ctrl+J)",
         "view_open_graph": "Open Knowledge Graph (Ctrl+G)",
         "view_open_ai": "Open AI Assistant (Ctrl+E)",
         "ai_check_ollama": "Check Ollama Connection",
@@ -297,6 +298,7 @@ I18N = {
         "edit_delete_line": "删除当前行 (Ctrl+D)",
         "edit_toggle_lang": "ENG-中文",
         "view_quick_switch": "快速切换笔记 (Ctrl+P)",
+        "menu_toggle_sidebars": "切换侧边栏 (Ctrl+J)",
         "view_open_graph": "打开知识图谱 (Ctrl+G)",
         "view_open_ai": "打开AI助手 (Ctrl+E)",
         "ai_check_ollama": "检测Ollama连接",
@@ -703,6 +705,7 @@ class CioNoteApp:
         # ========== 左侧：文件树 ==========
         left_frame = ttk.Frame(main_paned, width=240)
         main_paned.add(left_frame, weight=1)
+        self._left_frame = left_frame
         
         sidebar_label = ttk.Label(left_frame, text=self.T["sidebar_vault"], font=("Microsoft YaHei UI", 11, "bold"))
         sidebar_label.pack(anchor=tk.W, padx=8, pady=(8,4))
@@ -777,6 +780,16 @@ class CioNoteApp:
         # ========== 右侧面板 ==========
         right_frame = ttk.Frame(main_paned, width=320)
         main_paned.add(right_frame, weight=2)
+        self._right_frame = right_frame
+        self._main_paned = main_paned
+
+        # Ctrl+X 一键收起/展开两侧边栏（编辑器里有选区时仍是"剪切"）
+        self._sidebars_collapsed = False
+        self._saved_sashes = None
+        self.root.bind("<Control-j>", self._toggle_sidebars)
+        # Text 控件里 Ctrl+J 默认是"插入换行"（class binding 先于 root binding），
+        # 必须在控件级绑定并 return "break" 才能拦住换行、只做侧栏切换
+        self.editor.bind("<Control-j>", self._toggle_sidebars)
         
         self.right_notebook = ttk.Notebook(right_frame)
         self.right_notebook.pack(fill=tk.BOTH, expand=True, padx=8, pady=8)
@@ -871,6 +884,7 @@ class CioNoteApp:
         )
         self.chat_input.pack(fill=tk.X, pady=(0,4))
         self.chat_input.bind("<Control-Return>", lambda e: self._send_chat_message())
+        self.chat_input.bind("<Control-j>", self._toggle_sidebars)  # 同上：拦"插入换行"
         
         btn_send = ttk.Button(input_frame, text=self.T["btn_send"], command=self._send_chat_message)
         btn_send.pack(fill=tk.X)
@@ -949,6 +963,8 @@ class CioNoteApp:
         
         view_menu = tk.Menu(menubar, tearoff=0)
         view_menu.add_command(label=T["view_quick_switch"], command=self._quick_switch)
+        view_menu.add_command(label=T["menu_toggle_sidebars"], accelerator="Ctrl+J",
+                              command=self._toggle_sidebars)
         view_menu.add_command(label=T["view_open_graph"], command=lambda: self.right_notebook.select(2))
         view_menu.add_command(label=T["view_open_ai"], command=lambda: self.right_notebook.select(0))
         menubar.add_cascade(label=T["menu_view"], menu=view_menu)
@@ -1712,6 +1728,32 @@ class CioNoteApp:
         except Exception as e:
             messagebox.showerror("Error", f"无法打开命令提示符：{e}\n\n请手动打开 cmd 并粘贴命令：\n{cmd}")
     
+    def _toggle_sidebars(self, event=None):
+        """Ctrl+J：一键收起/展开两侧边栏（文件树 + AI面板），编辑器全宽"""
+        if not self._sidebars_collapsed:
+            try:
+                self._saved_sashes = (self._main_paned.sashpos(0), self._main_paned.sashpos(1))
+            except Exception:
+                self._saved_sashes = None
+            self._main_paned.forget(self._left_frame)
+            self._main_paned.forget(self._right_frame)
+            self._sidebars_collapsed = True
+        else:
+            self._main_paned.insert(0, self._left_frame, weight=1)
+            self._main_paned.add(self._right_frame, weight=2)
+            if self._saved_sashes:
+                self.root.after_idle(self._restore_sashes)
+            self._sidebars_collapsed = False
+        return "break"  # 拦下 Text 控件默认的"插入换行"
+
+    def _restore_sashes(self):
+        """恢复收起前的分隔条位置"""
+        try:
+            self._main_paned.sashpos(0, self._saved_sashes[0])
+            self._main_paned.sashpos(1, self._saved_sashes[1])
+        except Exception:
+            pass
+
     def _open_api_settings(self):
         """配置在线大模型 API（OpenAI 兼容接口）"""
         dlg = tk.Toplevel(self.root)
