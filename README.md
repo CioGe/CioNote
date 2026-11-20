@@ -87,6 +87,7 @@ Menu **AI Assistant → Online API Settings** → Backend `openai`:
 | `Ctrl+B` / `Ctrl+I` | Bold / Italic |
 | `` Ctrl+` `` | Insert wiki link |
 | `Ctrl+G` / `Ctrl+E` | Knowledge graph / AI panel |
+| `Ctrl+J` | Toggle both sidebars (full-width editor) |
 | `Ctrl+Click` | Follow a wiki link |
 | `Ctrl+Enter` | Send chat message |
 

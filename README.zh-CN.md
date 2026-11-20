@@ -56,7 +56,7 @@ ollama run modelscope.cn/Qwen/Qwen2.5-3B-Instruct-GGUF
 ## ⌨️ 快捷键
 
 `Ctrl+O` 打开库 · `Ctrl+N` 新建 · `Ctrl+S` 保存 · `Ctrl+P` 快速切换 ·
-`Ctrl+B`/`Ctrl+I` 加粗斜体 · `` Ctrl+` `` 插入双链 · `Ctrl+G` 知识图谱 ·
+`Ctrl+B`/`Ctrl+I` 加粗斜体 · `` Ctrl+` `` 插入双链 · `Ctrl+G` 知识图谱 · `Ctrl+J` 一键收起/展开两侧边栏 ·
 `Ctrl+E` AI 助手 · `Ctrl+Enter` 发送消息
 
 ## 🔧 排障
