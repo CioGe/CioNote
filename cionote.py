@@ -2089,19 +2089,40 @@ class CioNoteApp:
                           "explanation": str(raw.get("explanation") or
                                              raw.get("reason") or "").strip()}
 
-        results = []
-        for index, answer in enumerate(answers, 1):
-            if index in by_id:
-                results.append(by_id[index])
-                continue
+        def local_exact(index, answer):
+            """只做高置信度本地判断：选择题索引 / 填空题规范化后完全一致。"""
             widget = self.quiz_widgets[index - 1]
             if answer["type"] == "single":
-                correct = (answer["answer_index"] == widget["answer"])
-            elif answer["type"] == "fill":
-                correct = bool(_norm_text(answer["user_answer"]) and
-                               _norm_text(answer["user_answer"]) == _norm_text(widget["answer"]))
-            else:
+                return answer["answer_index"] == widget["answer"]
+            if answer["type"] == "fill":
+                return bool(_norm_text(answer["user_answer"]) and
+                            _norm_text(answer["user_answer"]) == _norm_text(widget["answer"]))
+            return None
+
+        ok_note = ("本地校验：答案与题库标准答案一致。" if self.lang == "zh" else
+                   "Local check: answer matches the answer key.")
+        wrong_note = ("本地校验：所选选项与标准答案不一致。" if self.lang == "zh" else
+                      "Local check: selected option does not match the answer key.")
+
+        results = []
+        for index, answer in enumerate(answers, 1):
+            local = local_exact(index, answer)
+            if index in by_id:
+                entry = dict(by_id[index])
+                # 小模型偶尔会把完全一致的答案判错；这里只纠正自相矛盾的结果。
+                # 填空题若只是措辞不同（本地不一致但模型认为正确），仍尊重模型判断。
+                if local is True and not entry["correct"]:
+                    entry["correct"] = True
+                    entry["explanation"] = ok_note
+                elif answer["type"] == "single" and local is False and entry["correct"]:
+                    entry["correct"] = False
+                    entry["explanation"] = wrong_note
+                results.append(entry)
+                continue
+            if local is None:
                 correct = False
+            else:
+                correct = bool(local)
             fallback = ("本地精确比对：答案一致。" if correct else
                         "模型未返回结果，本地精确比对未通过；开放题建议对照要点复核。")
             results.append({"correct": correct, "explanation": fallback})
