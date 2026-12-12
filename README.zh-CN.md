@@ -74,6 +74,7 @@ ollama run modelscope.cn/Qwen/Qwen2.5-3B-Instruct-GGUF
 
 - 启动不起来 → `launcher.log`
 - AI 聊不起来 → `~/.cionote_ai.log`（含真实失败原因）
+- 在线接口报 **401 Unauthorized** → 保存的 API Key 无效、过期或格式不对。到「AI助手 → 在线API设置」更新 Key，或点「💻 本地」改用 Ollama。注意看「路由」指示条：只要是在线路由，即使 Ollama 显示已连接，请求仍会发到在线接口。
 - exit code 9009 → `python` 是微软商店占位符，装真 Python 并勾 PATH + tcl/tk
 
 ## 📄 许可证

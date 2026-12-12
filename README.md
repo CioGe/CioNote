@@ -120,6 +120,7 @@ Double-click **`Build EXE.bat`** — produces a portable `CioNote.exe` in `dist/
 
 - Won't launch → read `launcher.log`
 - AI won't chat → read `~/.cionote_ai.log` (connection & request errors, with real causes)
+- Online API returns **401 Unauthorized** → the saved API key is invalid, expired, or in the wrong format. Open **AI Assistant → Online API Settings** to update it, or click **Local** to use Ollama. Keep an eye on the Route indicator: an online route keeps sending requests online even when Ollama shows connected.
 - Launcher exits with code 9009 → your `python` is the Microsoft Store placeholder; the launcher auto-skips it, otherwise install real Python with "Add to PATH" + "tcl/tk"
 
 ## 🤝 Contributing

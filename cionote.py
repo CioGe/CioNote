@@ -449,6 +449,10 @@ I18N = {
         "quiz_generated": "Generated {} questions ({}).",
         "quiz_empty": "The model returned no valid questions. Try a longer note or check the AI log.",
         "quiz_llm_error": "AI request failed: {}. Check the AI log for details.",
+        "quiz_http_401": "Online API returned 401 Unauthorized: the API key is missing, invalid, expired, or in the wrong format. Detail: {detail}. Open AI Assistant -> Online API Settings to update it, or click Local to use Ollama.",
+        "quiz_http_403": "Online API returned 403 Forbidden: this key has no access to that model. Detail: {detail}. Check your plan or switch to Local.",
+        "quiz_http_429": "Online API returned 429: rate limit or quota reached. Detail: {detail}. Wait a moment or switch to Local.",
+        "quiz_http_other": "Online API returned HTTP {code}: {detail}",
         "quiz_no_llm": "AI is not configured. Set up Ollama or an online API first.",
         "quiz_answer_all": "Answer all questions before grading ({} unanswered).",
         "quiz_result": "Score: {}/{} correct",
@@ -557,6 +561,10 @@ I18N = {
         "quiz_generated": "已生成 {} 道题（{}）。",
         "quiz_empty": "模型未返回有效题目。请换更长的笔记，或查看 AI 日志。",
         "quiz_llm_error": "AI 请求失败：{}。详情见 AI 日志。",
+        "quiz_http_401": "在线接口返回 401：API Key 缺失、无效、过期或格式不对。服务返回：{detail}。请到「AI助手 → 在线API设置」更新 Key，或点「💻 本地」改用 Ollama。",
+        "quiz_http_403": "在线接口返回 403：这个 Key 无权访问所选模型。服务返回：{detail}。请检查账户权限，或切换到本地模型。",
+        "quiz_http_429": "在线接口返回 429：触发限流或额度用尽。服务返回：{detail}。稍后再试，或切换到本地模型。",
+        "quiz_http_other": "在线接口返回 HTTP {code}：{detail}",
         "quiz_no_llm": "尚未配置 AI。请先设置 Ollama 或在线接口。",
         "quiz_answer_all": "还有 {} 题未作答，请全部作答后再判卷。",
         "quiz_result": "得分：{}/{} 正确",
@@ -1790,6 +1798,22 @@ class CioNoteApp:
         except Exception:
             pass
 
+    def _online_http_message(self, error):
+        """把在线接口的 HTTP 错误翻译成用户能直接行动的提示，而不是只显示 401。"""
+        detail = ""
+        try:
+            raw = error.read()
+            if isinstance(raw, bytes):
+                detail = raw.decode("utf-8", "ignore").strip()[:240]
+            else:
+                detail = str(raw).strip()[:240]
+        except Exception:
+            pass
+        _ai_log("在线API HTTP %s: %s" % (error.code, detail))
+        key = {401: "quiz_http_401", 403: "quiz_http_403",
+               429: "quiz_http_429"}.get(error.code, "quiz_http_other")
+        return self.T[key].format(code=error.code, detail=detail or "-")
+
     def _ai_json_request(self, system_prompt, user_prompt, timeout=300):
         """非流式结构化 AI 请求：出题/判卷只要一个 JSON，避免逐题请求拖死界面。
 
@@ -1810,8 +1834,11 @@ class CioNoteApp:
             req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"),
                                          headers=headers)
             _ai_log("知识检测请求在线API: %s  model=%s" % (url, self.api_model))
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                obj = json.loads(resp.read().decode("utf-8", "ignore"))
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    obj = json.loads(resp.read().decode("utf-8", "ignore"))
+            except urllib.error.HTTPError as e:
+                raise RuntimeError(self._online_http_message(e)) from e
             if obj.get("error"):
                 raise RuntimeError(str(obj["error"]))
             choices = obj.get("choices") or []
