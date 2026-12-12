@@ -5,7 +5,7 @@
 **[English](README.md)** | 简体中文
 
 一个用 Python 标准库（tkinter）写的轻量笔记工具，风格接近 Obsidian：
-编辑/预览一体、双向链接、反向链接、知识图谱，右侧自带 AI 助手聊天面板（本地 Ollama 或任意 OpenAI 兼容接口）。
+编辑/预览一体、双向链接、反向链接、AI 知识检测，右侧自带 AI 助手聊天面板（本地 Ollama 或任意 OpenAI 兼容接口）。
 
 **纯标准库、零第三方依赖**；笔记是普通 `.md` 文件，数据永远在你自己电脑上。
 
@@ -15,7 +15,8 @@
 
 - 📝 所见即所得 Markdown 编辑
 - 🔗 双向链接 `[[笔记名]]`，`Ctrl+Click` 跳转；🔙 反向链接面板
-- 🕸 知识图谱可视化（Ctrl+G）
+- 📝 AI 知识检测（Ctrl+G）：根据当前笔记生成 10–20 道题，AI 判卷后正确标绿、错误标红并解释错因
+- 🧠 错题记忆：默认开启，错题写入本机 `~/.cionote_mistakes.json`，下次出题重点覆盖；AI 助手面板可随时关闭
 - 🤖 内置 AI 助手：本地 Ollama（离线私密）或在线 API（DeepSeek / 智谱 / 硅基流动 / OpenAI）
 - 🔒 隐私优先：API Key 用 Windows DPAPI 加密存储，绝不明文落盘
 - 📦 零依赖，装好 Python 就能跑；🌍 中英双语界面
@@ -53,10 +54,20 @@ ollama run modelscope.cn/Qwen/Qwen2.5-3B-Instruct-GGUF
 | 硅基流动 | `https://api.siliconflow.cn/v1` | `Qwen/Qwen2.5-7B-Instruct` |
 | OpenAI | `https://api.openai.com/v1` | `gpt-4o-mini` |
 
+## 📝 知识检测
+
+打开一篇笔记，按 `Ctrl+G` 进入「知识检测」：
+
+1. 点 **生成考题**：程序读取当前笔记，让 AI 按篇幅生成 10–20 道题（短笔记 10 道，长笔记最多 20 道）。选择题和填空题直接给出选项/输入框，开放题给文本框。
+2. 全部作答后点 **判卷**：AI 一次性判完整卷，正确题标绿，错题标红并简短说明错在哪。
+3. **记忆错题**：AI 助手面板里的「记忆错题」默认开启，错题会写入 `~/.cionote_mistakes.json`，下次出题优先覆盖这些薄弱点；取消勾选即停止记录。
+
+出题和判卷各只发一次结构化请求，本地模型只加载一次，不会逐题卡死界面。
+
 ## ⌨️ 快捷键
 
 `Ctrl+O` 打开库 · `Ctrl+N` 新建 · `Ctrl+S` 保存 · `Ctrl+P` 快速切换 ·
-`Ctrl+B`/`Ctrl+I` 加粗斜体 · `` Ctrl+` `` 插入双链 · `Ctrl+G` 知识图谱 · `Ctrl+J` 一键收起/展开两侧边栏 ·
+`Ctrl+B`/`Ctrl+I` 加粗斜体 · `` Ctrl+` `` 插入双链 · `Ctrl+G` 知识检测 · `Ctrl+J` 一键收起/展开两侧边栏 ·
 `Ctrl+E` AI 助手 · `Ctrl+Enter` 发送消息
 
 ## 🔧 排障

@@ -6,7 +6,7 @@
 
 **A local-first note app with a built-in AI assistant — pure Python, zero dependencies.**
 
-Bi-directional links · Backlinks · Knowledge graph · Local LLM chat · Your data never leaves your machine
+Bi-directional links · Backlinks · AI knowledge check · Local LLM chat · Your data never leaves your machine
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.8%2B-blue.svg)](https://www.python.org/downloads/)
@@ -26,7 +26,8 @@ Bi-directional links · Backlinks · Knowledge graph · Local LLM chat · Your d
 - **📝 WYSIWYG markdown editor** — bold / italic / headings / code / lists, with live preview
 - **🔗 Bi-directional links** — type `[[Note Name]]` to connect ideas, `Ctrl+Click` to jump
 - **🔙 Backlinks panel** — every note shows what points back to it
-- **🕸 Knowledge graph** — visualize your whole vault (Ctrl+G)
+- **📝 Knowledge check** — generate a 10–20 question quiz from the open note (Ctrl+G), grade it with your configured AI, and see correct answers in green / mistakes in red
+- **🧠 Mistake memory** — optionally save wrong answers to `~/.cionote_mistakes.json`; future quizzes focus on weak points. Turn it off anytime in the AI Assistant panel
 - **🤖 Built-in AI assistant** — chat with a **local model via Ollama** (offline & private) or any **OpenAI-compatible API** (DeepSeek, GLM, SiliconFlow, OpenAI…)
 - **🔒 Privacy by design** — plain `.md` files on your disk; API keys are encrypted with Windows DPAPI, never stored in plaintext
 - **📦 Zero dependencies** — pure Python standard library (tkinter). No pip install, no node_modules, no wallet drain
@@ -78,6 +79,16 @@ Menu **AI Assistant → Online API Settings** → Backend `openai`:
 
 > **No API key ships with this app** — get your own (most services have a free tier). Keys are DPAPI-encrypted on disk and masked in the UI (`sk-****7f3a`).
 
+## 📝 Knowledge Check
+
+Open a note, press `Ctrl+G`, then:
+
+1. **Generate Quiz** — the app reads the current note and asks your configured AI for 10–20 questions (short notes: 10; long notes: up to 20). Multiple-choice and fill-in questions get native controls; open questions get a text box.
+2. **Grade Quiz** — answer everything, then grade once. Correct items turn green, wrong ones red, with a short AI explanation of each mistake.
+3. **Remember mistakes** — the **Remember mistakes** checkbox in the AI Assistant tab is on by default. Wrong answers are saved to `~/.cionote_mistakes.json` and used as focus points next time. Turn it off to stop recording.
+
+The entire quiz and grading each use **one** structured AI request, so the local model only loads once and the UI stays responsive.
+
 ## ⌨️ Keyboard Shortcuts
 
 | Key | Action |
@@ -86,7 +97,7 @@ Menu **AI Assistant → Online API Settings** → Backend `openai`:
 | `Ctrl+S` / `Ctrl+P` | Save / Quick switch note |
 | `Ctrl+B` / `Ctrl+I` | Bold / Italic |
 | `` Ctrl+` `` | Insert wiki link |
-| `Ctrl+G` / `Ctrl+E` | Knowledge graph / AI panel |
+| `Ctrl+G` / `Ctrl+E` | Knowledge check / AI panel |
 | `Ctrl+J` | Toggle both sidebars (full-width editor) |
 | `Ctrl+Click` | Follow a wiki link |
 | `Ctrl+Enter` | Send chat message |
@@ -99,7 +110,7 @@ Double-click **`Build EXE.bat`** — produces a portable `CioNote.exe` in `dist/
 
 | File | Purpose |
 |---|---|
-| `cionote.py` | The entire app (~2000 lines, single file) |
+| `cionote.py` | The entire app (single file, standard library only) |
 | `launch.ps1` | Launcher: interpreter auto-detect + Ollama probe + logging |
 | `Launch CioNote.bat` / `DEBUG-Launcher.bat` | Normal / debug entry points |
 | `Download-Model-ChinaMirror.bat` | One-click model download via ModelScope mirror |

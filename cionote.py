@@ -19,8 +19,6 @@ import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, simpledialog
 import html as html_lib
 import re
-import random
-import math
 import base64
 
 # ========== 全局常量 ==========
@@ -28,6 +26,10 @@ OLLAMA_HOST = "http://localhost:11434"
 DEFAULT_MODEL = "qwen2.5:3b"
 CONFIG_FILE = os.path.join(os.path.expanduser("~"), ".cionote_config.json")
 AI_LOG_FILE = os.path.join(os.path.expanduser("~"), ".cionote_ai.log")
+# 错题记忆：本机 JSON 文件；仅在"记忆选项"开启且用户点判卷后写入
+MISTAKES_FILE = os.path.join(os.path.expanduser("~"), ".cionote_mistakes.json")
+QUIZ_MIN = 10
+QUIZ_MAX = 20
 
 # 应用图标：开发时在 assets/ 里，PyInstaller 打包后在 sys._MEIPASS 里
 if getattr(sys, "frozen", False):
@@ -190,6 +192,166 @@ def _mask_secret(plain):
         return "*" * len(plain)
     return plain[:3] + "****" + plain[-4:]
 
+
+# ========== 知识检测辅助函数（无 UI 依赖，方便单独测试） ==========
+def _quiz_question_count(note_text):
+    """根据笔记篇幅决定题量：短笔记 10 道，长笔记最多 20 道。"""
+    n = len(note_text or "")
+    if n < 400:
+        count = 10
+    elif n < 1200:
+        count = 12
+    elif n < 3000:
+        count = 15
+    elif n < 6000:
+        count = 18
+    else:
+        count = 20
+    return max(QUIZ_MIN, min(QUIZ_MAX, count))
+
+
+def _extract_json_object(text):
+    """从模型输出里抠出 JSON 对象；兼容 ```json 代码块和前后废话。"""
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("empty model output")
+    s = text.strip()
+    s = re.sub(r"^```(?:json|JSON)?\s*", "", s)
+    s = re.sub(r"\s*```$", "", s)
+    start, end = s.find("{"), s.rfind("}")
+    if start >= 0 and end > start:
+        s = s[start:end + 1]
+    obj = json.loads(s)
+    if not isinstance(obj, dict):
+        raise ValueError("model output is not a JSON object")
+    return obj
+
+
+def _answer_to_index(answer, options):
+    """把 A / 1 / 选项文本统一换成 0 基索引，识别不了返回 None。"""
+    if answer is None or isinstance(answer, bool):
+        return None
+    if isinstance(answer, int) and 0 <= answer < len(options):
+        return answer
+    s = str(answer).strip()
+    if not s:
+        return None
+    m = re.match(r"^([A-Da-d])\s*[.、:：)）]?\s*", s)
+    if m:
+        idx = ord(m.group(1).upper()) - 65
+        return idx if idx < len(options) else None
+    if s.isdigit():
+        num = int(s)
+        if 1 <= num <= len(options):
+            return num - 1
+        if 0 <= num < len(options):
+            return num
+        return None
+    for idx, opt in enumerate(options):
+        core = re.sub(r"^[A-Da-d]\s*[.、:：)）]\s*", "", str(opt)).strip()
+        if s == str(opt).strip() or s == core:
+            return idx
+    for idx, opt in enumerate(options):
+        core = re.sub(r"^[A-Da-d]\s*[.、:：)）]\s*", "", str(opt)).strip()
+        if core and (core in s or (len(s) >= 3 and s in core)):
+            return idx
+    return None
+
+
+def _norm_text(value):
+    """填空题本地兜底比对：忽略空白和常见标点、统一大小写。"""
+    s = str(value or "").strip().lower()
+    return re.sub(r"[\s，。,.!！?？:：;；、\"'`]", "", s)
+
+
+def _normalize_questions(raw_questions, expected=None):
+    """把模型返回的题目字典规整成 UI 可渲染的统一结构。"""
+    normalized = []
+    for raw in raw_questions or []:
+        if not isinstance(raw, dict):
+            continue
+        qtype_raw = str(raw.get("type") or raw.get("kind") or "").strip().lower()
+        if qtype_raw in ("single", "single_choice", "multiple_choice", "choice", "mcq", "选择", "选择题"):
+            qtype = "single"
+        elif qtype_raw in ("fill", "fill_blank", "blank", "cloze", "填空", "填空题"):
+            qtype = "fill"
+        elif qtype_raw in ("open", "open_question", "essay", "short_answer", "开放", "开放题", "简答"):
+            qtype = "open"
+        else:
+            continue
+        question = str(raw.get("question") or raw.get("q") or "").strip()
+        if not question:
+            continue
+        if qtype == "single":
+            options = raw.get("options") or raw.get("choices") or []
+            if isinstance(options, str):
+                options = [line.strip() for line in options.splitlines() if line.strip()]
+            options = [str(o).strip() for o in options if str(o).strip()]
+            if len(options) < 2:
+                continue
+            options = options[:4]
+            answer = _answer_to_index(raw.get("answer", raw.get("correct_answer")), options)
+            if answer is None:
+                continue
+            normalized.append({"type": qtype, "question": question,
+                               "options": options, "answer": answer})
+        elif qtype == "fill":
+            answer = str(raw.get("answer") or raw.get("correct_answer") or "").strip()
+            if not answer:
+                continue
+            normalized.append({"type": qtype, "question": question, "answer": answer})
+        else:
+            reference = str(raw.get("answer") or raw.get("reference")
+                            or raw.get("key_points") or "").strip()
+            normalized.append({"type": qtype, "question": question, "answer": reference})
+        if expected and len(normalized) >= expected:
+            break
+    return normalized
+
+
+def _load_mistakes(limit=None):
+    """读取本机错题记忆；文件损坏时当作空，绝不影响主程序。"""
+    try:
+        if not os.path.exists(MISTAKES_FILE):
+            return []
+        with open(MISTAKES_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        entries = data.get("mistakes", []) if isinstance(data, dict) else data
+        if not isinstance(entries, list):
+            return []
+        entries = [e for e in entries if isinstance(e, dict)]
+        return entries[-limit:] if limit else entries
+    except Exception as e:
+        _ai_log("读取错题记忆失败: %r" % (e,))
+        return []
+
+
+def _format_mistake_focus(entries, max_chars=1800):
+    """把历史错题压成一小段提示词，避免长笔记 + 长记忆拖慢模型。"""
+    lines = []
+    for entry in (entries or [])[-8:]:
+        qtype = entry.get("type_label") or entry.get("type") or "quiz"
+        question = str(entry.get("question") or "").strip().replace("\n", " ")
+        answer = str(entry.get("correct_answer") or "").strip().replace("\n", " ")
+        if question:
+            lines.append("- [%s] %s => %s" % (qtype, question[:140], answer[:100]))
+    return "\n".join(lines)[:max_chars]
+
+
+def _append_mistakes(new_entries, cap=200):
+    """追加错题并限制总量；原子替换避免写一半时损坏文件。"""
+    entries = _load_mistakes() + [e for e in (new_entries or []) if isinstance(e, dict)]
+    entries = entries[-cap:]
+    try:
+        tmp = MISTAKES_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"mistakes": entries}, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, MISTAKES_FILE)
+        return len(new_entries or [])
+    except Exception as e:
+        _ai_log("写入错题记忆失败: %r" % (e,))
+        return 0
+
+
 # 多语言文本
 I18N = {
     "en": {
@@ -211,7 +373,7 @@ I18N = {
         "edit_toggle_lang": "ENG-中文",
         "view_quick_switch": "Quick Switch Note (Ctrl+P)",
         "menu_toggle_sidebars": "Toggle Sidebars (Ctrl+J)",
-        "view_open_graph": "Open Knowledge Graph (Ctrl+G)",
+        "view_open_quiz": "Open Knowledge Check (Ctrl+G)",
         "view_open_ai": "Open AI Assistant (Ctrl+E)",
         "ai_check_ollama": "Check Ollama Connection",
         "ai_install_ollama": "Install Ollama Local LLM",
@@ -241,16 +403,17 @@ I18N = {
         "tree_show_explorer": "📂 Show in Explorer",
         "tab_ai": "🤖 AI Assistant",
         "tab_backlinks": "🔗 Backlinks",
-        "tab_graph": "🕸️ Knowledge Graph",
+        "tab_quiz": "📝 Knowledge Check",
         "ollama_connected": "✅ Ollama Connected",
         "ollama_not_detected": "⚠️ Ollama Not Detected",
         "btn_install_guide": "Install Guide",
         "btn_clear_chat": "Clear Chat",
         "btn_send": "Send (Ctrl+Enter)",
-        "btn_refresh_graph": "🔄 Refresh Graph",
+        "btn_gen_quiz": "✨ Generate Quiz",
+        "btn_grade_quiz": "✅ Grade Quiz",
         "status_ready": "Ready | Open vault to start (Ctrl+O)",
         "welcome_title": "# Welcome to CioNote 📝",
-        "welcome_intro": "A lightweight local note-taking tool with built-in local AI assistant:\n\n## Quick Start\n- **Ctrl+O** Open vault (select an empty folder)\n- **Ctrl+N** Create new note\n- Type `[[NoteName]]` to create bidirectional links\n- **Ctrl+G** Open knowledge graph\n- **Ctrl+E** Open AI assistant chat panel\n\n## AI Assistant Setup\n1. Download and install Ollama from [ollama.com](https://ollama.com) (one-click install)\n2. Download the model via the ModelScope China mirror: `ollama run modelscope.cn/Qwen/Qwen2.5-3B-Instruct-GGUF` (~2GB, CPU is fine)\n3. Come back and start chatting with local AI - completely free, offline, private\n\n## Shortcuts\n- **Ctrl+J** Toggle sidebars | **Ctrl+B** Bold | **Ctrl+I** Italic | **Ctrl+`** Insert wikilink\n- **Ctrl+P** Quick switch note | **Ctrl+D** Delete current line\n- **Ctrl+Click** Click wikilink to jump directly",
+        "welcome_intro": "A lightweight local note-taking tool with built-in local AI assistant:\n\n## Quick Start\n- **Ctrl+O** Open vault (select an empty folder)\n- **Ctrl+N** Create new note\n- Type `[[NoteName]]` to create bidirectional links\n- **Ctrl+G** Open Knowledge Check: generate a 10-20 question quiz from the current note, then grade it. Wrong answers can be remembered locally (toggle in AI Assistant).\n- **Ctrl+E** Open AI assistant chat panel\n\n## AI Assistant Setup\n1. Download and install Ollama from [ollama.com](https://ollama.com) (one-click install)\n2. Download the model via the ModelScope China mirror: `ollama run modelscope.cn/Qwen/Qwen2.5-3B-Instruct-GGUF` (~2GB, CPU is fine)\n3. Come back and start chatting with local AI - completely free, offline, private\n\n## Shortcuts\n- **Ctrl+J** Toggle sidebars | **Ctrl+B** Bold | **Ctrl+I** Italic | **Ctrl+`** Insert wikilink\n- **Ctrl+P** Quick switch note | **Ctrl+D** Delete current line\n- **Ctrl+Click** Click wikilink to jump directly",
         "ai_welcome": "Hello! I'm your local AI assistant.\n\n✅ Ollama installed and running? Just ask me anything here.\n🌐 In mainland China, `ollama pull qwen2.5:3b` often fails with \"lookup registry.ollama.ai: no such host\". Use the ModelScope China mirror instead: menu AI Assistant -> Download model (China mirror), it works without a proxy.\n❓ Not installed yet? Click \"Install Guide\" for free offline local AI.\n\n💡 You can also select text in the editor, right-click and choose \"Ask AI about Selection\".",
         "btn_ok": "OK",
         "btn_cancel": "Cancel",
@@ -279,6 +442,24 @@ I18N = {
         "msg_http_error": "❌ Ollama rejected the request (HTTP {})\n\nRequested model: `{}`\nServer says: {}\n\nThat exact model name is probably not installed. Click ↻ and pick from the Model dropdown - run `ollama list` in cmd to see the real names.",
         "msg_conn_error": "❌ Cannot reach Ollama: {}\n\nChecklist:\n1. Is Ollama running? Look for its tray icon, or run `ollama list`\n2. Custom port / remote host? Set the OLLAMA_HOST environment variable\n3. A proxy/VPN tool can hijack localhost traffic - try disabling it",
         "msg_request_error": "❌ Request failed: {}: {}\n\nDetails were written to the AI log file.",
+        "quiz_hint": "Open a note, then generate a quiz from its content.",
+        "quiz_no_note": "Please open a note first (Ctrl+O), then generate a quiz.",
+        "quiz_generating": "Generating quiz... (first run loads the model, may take a while)",
+        "quiz_grading": "Grading...",
+        "quiz_generated": "Generated {} questions ({}).",
+        "quiz_empty": "The model returned no valid questions. Try a longer note or check the AI log.",
+        "quiz_llm_error": "AI request failed: {}. Check the AI log for details.",
+        "quiz_no_llm": "AI is not configured. Set up Ollama or an online API first.",
+        "quiz_answer_all": "Answer all questions before grading ({} unanswered).",
+        "quiz_result": "Score: {}/{} correct",
+        "quiz_correct": "✓ Correct",
+        "quiz_wrong": "✗ Wrong - correct answer: ",
+        "quiz_type_single": "Multiple choice",
+        "quiz_type_fill": "Fill in the blank",
+        "quiz_type_open": "Open question",
+        "quiz_memory": "Remember mistakes",
+        "quiz_memory_tip": "When on, wrong answers are saved to {} and used to focus future quizzes.",
+        "quiz_saved_mistakes": "Saved {} wrong answer(s) to local memory.",
     },
     "zh": {
         "app_title": "CioNote - 本地笔记+AI助手",
@@ -299,7 +480,7 @@ I18N = {
         "edit_toggle_lang": "ENG-中文",
         "view_quick_switch": "快速切换笔记 (Ctrl+P)",
         "menu_toggle_sidebars": "切换侧边栏 (Ctrl+J)",
-        "view_open_graph": "打开知识图谱 (Ctrl+G)",
+        "view_open_quiz": "打开知识检测 (Ctrl+G)",
         "view_open_ai": "打开AI助手 (Ctrl+E)",
         "ai_check_ollama": "检测Ollama连接",
         "ai_install_ollama": "安装Ollama本地大模型",
@@ -329,16 +510,17 @@ I18N = {
         "tree_show_explorer": "📂 在资源管理器中显示",
         "tab_ai": "🤖 AI助手",
         "tab_backlinks": "🔗 反向链接",
-        "tab_graph": "🕸️ 知识图谱",
+        "tab_quiz": "📝 知识检测",
         "ollama_connected": "✅ Ollama已连接",
         "ollama_not_detected": "⚠️ 未检测到Ollama",
         "btn_install_guide": "安装指引",
         "btn_clear_chat": "清空对话",
         "btn_send": "发送 (Ctrl+Enter)",
-        "btn_refresh_graph": "🔄 刷新图谱",
+        "btn_gen_quiz": "✨ 生成考题",
+        "btn_grade_quiz": "✅ 判卷",
         "status_ready": "就绪 | 打开笔记库开始使用 (Ctrl+O)",
         "welcome_title": "# 欢迎使用 CioNote 📝",
-        "welcome_intro": "这是一个轻量级本地笔记工具，自带本地AI助手：\n\n## 快速开始\n- **Ctrl+O** 打开笔记库（选一个空文件夹）\n- **Ctrl+N** 新建笔记\n- 输入 `[[笔记名]]` 创建双向链接\n- **Ctrl+G** 打开知识图谱\n- **Ctrl+E** 打开AI助手聊天面板\n\n## AI助手使用说明\n1. 去 [ollama.com](https://ollama.com) 下载安装Ollama（一键安装）\n2. 在命令提示符里用 ModelScope 国内源下载模型：`ollama run modelscope.cn/Qwen/Qwen2.5-3B-Instruct-GGUF`（约2GB，CPU 即可运行）\n3. 回到这里就能直接和本地AI聊天了，完全免费、离线、隐私安全\n\n## 快捷键\n- **Ctrl+J** 切换侧边栏 | **Ctrl+B** 加粗 | **Ctrl+I** 斜体 | **Ctrl+`** 插入双链\n- **Ctrl+P** 快速切换笔记 | **Ctrl+D** 删除当前行\n- **Ctrl+Click** 点击双链直接跳转",
+        "welcome_intro": "这是一个轻量级本地笔记工具，自带本地AI助手：\n\n## 快速开始\n- **Ctrl+O** 打开笔记库（选一个空文件夹）\n- **Ctrl+N** 新建笔记\n- 输入 `[[笔记名]]` 创建双向链接\n- **Ctrl+G** 打开知识检测：根据当前笔记生成 10–20 道题并判卷，错题可记入本机（在 AI 助手里开关）\n- **Ctrl+E** 打开AI助手聊天面板\n\n## AI助手使用说明\n1. 去 [ollama.com](https://ollama.com) 下载安装Ollama（一键安装）\n2. 在命令提示符里用 ModelScope 国内源下载模型：`ollama run modelscope.cn/Qwen/Qwen2.5-3B-Instruct-GGUF`（约2GB，CPU 即可运行）\n3. 回到这里就能直接和本地AI聊天了，完全免费、离线、隐私安全\n\n## 快捷键\n- **Ctrl+J** 切换侧边栏 | **Ctrl+B** 加粗 | **Ctrl+I** 斜体 | **Ctrl+`** 插入双链\n- **Ctrl+P** 快速切换笔记 | **Ctrl+D** 删除当前行\n- **Ctrl+Click** 点击双链直接跳转",
         "ai_welcome": "你好！我是本地AI助手。\n\n✅ 已安装并启动Ollama？直接在这里提问即可。\n🌐 国内网络下 `ollama pull qwen2.5:3b` 常报 “lookup registry.ollama.ai: no such host”，请改用 ModelScope 国内源：菜单「AI助手 → 下载模型（国内源）」一键下载，无需代理。\n❓ 还没装？点「安装指引」查看完全免费、离线、隐私安全的本地大模型方案。\n\n💡 也可以在编辑器里选中文字，右键「选中内容提问AI」。",
         "btn_ok": "确定",
         "btn_cancel": "取消",
@@ -367,6 +549,25 @@ I18N = {
         "msg_http_error": "❌ 请求被 Ollama 拒绝（HTTP {}）\n\n请求的模型名：`{}`\n服务返回：{}\n\n大概率是这个名字的模型本机没装。点 ↻ 刷新后从「模型」下拉框选；也可以在 cmd 里跑 `ollama list` 看真实名字。",
         "msg_conn_error": "❌ 连不上 Ollama：{}\n\n排查建议：\n1. 确认 Ollama 正在运行（任务栏应有图标，或运行 `ollama list` 能出结果）\n2. 若改过端口/连远程服务，设置环境变量 OLLAMA_HOST\n3. 若开着代理软件，可能被系统代理拦截，试试临时关闭",
         "msg_request_error": "❌ 请求出错：{}：{}\n\n详细信息已写入 AI 日志文件。",
+
+        "quiz_hint": "打开一篇笔记，即可根据其内容生成考题。",
+        "quiz_no_note": "请先打开一篇笔记 (Ctrl+O)，再生成考题。",
+        "quiz_generating": "正在生成考题…（首次需加载模型，可能稍慢）",
+        "quiz_grading": "正在判卷…",
+        "quiz_generated": "已生成 {} 道题（{}）。",
+        "quiz_empty": "模型未返回有效题目。请换更长的笔记，或查看 AI 日志。",
+        "quiz_llm_error": "AI 请求失败：{}。详情见 AI 日志。",
+        "quiz_no_llm": "尚未配置 AI。请先设置 Ollama 或在线接口。",
+        "quiz_answer_all": "还有 {} 题未作答，请全部作答后再判卷。",
+        "quiz_result": "得分：{}/{} 正确",
+        "quiz_correct": "✓ 正确",
+        "quiz_wrong": "✗ 错误 — 正确答案：",
+        "quiz_type_single": "选择题",
+        "quiz_type_fill": "填空题",
+        "quiz_type_open": "开放题",
+        "quiz_memory": "记忆错题",
+        "quiz_memory_tip": "开启后错题会保存到 {}，下次出题会重点覆盖易错点。",
+        "quiz_saved_mistakes": "已保存 {} 道错题到本机记忆。",
     }
 }
 
@@ -379,6 +580,7 @@ class CioNoteApp:
         self.api_base = ""
         self.api_key = ""
         self.api_model = ""
+        self.memory_enabled = True   # 错题记忆开关，默认开启
         
         # 加载语言配置
         self.lang = "en"  # 默认英文
@@ -437,6 +639,7 @@ class CioNoteApp:
                     self.api_mode = config.get("api_mode", "ollama")
                     self.api_base = config.get("api_base", "")
                     self.api_model = config.get("api_model", "")
+                    self.memory_enabled = config.get("memory_enabled", True)
                     # 优先读取本机加密存储的密钥
                     encrypted = config.get("api_key_enc", "")
                     if encrypted:
@@ -454,7 +657,8 @@ class CioNoteApp:
         """保存配置文件（API Key 以本机加密形式存储，绝不写入明文）"""
         try:
             config = {"lang": self.lang, "api_mode": self.api_mode,
-                      "api_base": self.api_base, "api_model": self.api_model}
+                      "api_base": self.api_base, "api_model": self.api_model,
+                      "memory_enabled": self.memory_enabled}
             if self.api_key:
                 encrypted = _encrypt_secret(self.api_key)
                 if encrypted:
@@ -464,6 +668,12 @@ class CioNoteApp:
                 json.dump(config, f)
         except:
             pass
+
+    def _on_memory_toggle(self):
+        """AI 面板里的“记忆错题”开关：立即生效并写入本机配置。"""
+        self.memory_enabled = bool(self.memory_var.get())
+        self._save_config()
+        _ai_log("错题记忆已%s" % ("开启" if self.memory_enabled else "关闭"))
     
     def _toggle_language(self):
         """切换中英文语言"""
@@ -508,13 +718,21 @@ class CioNoteApp:
         # 右侧Notebook标签
         self.right_notebook.tab(0, text=T["tab_ai"])
         self.right_notebook.tab(1, text=T["tab_backlinks"])
-        self.right_notebook.tab(2, text=T["tab_graph"])
+        self.right_notebook.tab(2, text=T["tab_quiz"])
         
         # AI面板
         self.ui_refs["btn_install_guide"].config(text=T["btn_install_guide"])
         self.ui_refs["btn_clear_chat"].config(text=T["btn_clear_chat"])
         self.ui_refs["btn_send"].config(text=T["btn_send"])
-        self.ui_refs["btn_refresh_graph"].config(text=T["btn_refresh_graph"])
+        self.ui_refs["btn_gen_quiz"].config(text=T["btn_gen_quiz"])
+        self.ui_refs["btn_grade_quiz"].config(text=T["btn_grade_quiz"])
+        self.quiz_hint.config(text=T["quiz_hint"])
+        chk_memory = self.ui_refs.get("chk_memory")
+        if chk_memory:
+            chk_memory.config(text=T["quiz_memory"])
+        lbl_memory_tip = self.ui_refs.get("lbl_memory_tip")
+        if lbl_memory_tip:
+            lbl_memory_tip.config(text=T["quiz_memory_tip"].format(MISTAKES_FILE))
         lbl_model = self.ui_refs.get("lbl_model")
         if lbl_model:
             lbl_model.config(text=T["ai_model_label"])
@@ -861,6 +1079,21 @@ class CioNoteApp:
 
         self._refresh_route_buttons()
 
+        # 错题记忆开关：默认开启，状态写进 ~/.cionote_config.json
+        memory_row = ttk.Frame(chat_frame)
+        memory_row.pack(fill=tk.X, padx=4, pady=(0, 4))
+        self.memory_var = tk.BooleanVar(value=bool(self.memory_enabled))
+        chk_memory = ttk.Checkbutton(memory_row, text=self.T["quiz_memory"],
+                                     variable=self.memory_var,
+                                     command=self._on_memory_toggle)
+        chk_memory.pack(anchor=tk.W)
+        self.ui_refs["chk_memory"] = chk_memory
+        lbl_memory_tip = ttk.Label(
+            memory_row, text=self.T["quiz_memory_tip"].format(MISTAKES_FILE),
+            foreground="#6b7280", wraplength=270, justify=tk.LEFT)
+        lbl_memory_tip.pack(fill=tk.X, padx=(20, 0), pady=(2, 0))
+        self.ui_refs["lbl_memory_tip"] = lbl_memory_tip
+
         # 聊天记录区
         self.chat_display = tk.Text(
             chat_frame, wrap=tk.WORD, font=("Microsoft YaHei UI", 10),
@@ -904,31 +1137,50 @@ class CioNoteApp:
         self.backlinks_list.pack(fill=tk.BOTH, expand=True, padx=4, pady=4)
         self.backlinks_list.bind("<Double-Button-1>", self._open_backlink)
         
-        # --- 知识图谱面板（第三个标签） ---
-        graph_frame = ttk.Frame(self.right_notebook)
-        self.right_notebook.add(graph_frame, text=self.T["tab_graph"])
-        
-        self.graph_canvas = tk.Canvas(graph_frame, bg="#ffffff", relief=tk.FLAT, borderwidth=0)
-        self.graph_canvas.pack(fill=tk.BOTH, expand=True, padx=4, pady=4)
-        
-        btn_refresh_graph = ttk.Button(graph_frame, text=self.T["btn_refresh_graph"], command=self._build_graph, style="Secondary.TButton")
-        btn_refresh_graph.pack(fill=tk.X, padx=4, pady=4)
-        self.ui_refs["btn_refresh_graph"] = btn_refresh_graph
-        
-        # 图谱交互变量
-        self.graph_nodes = {}
-        self.graph_edges = []
-        self.graph_dragging = None
-        self.graph_pan_x = 0
-        self.graph_pan_y = 0
-        self.graph_scale = 1.0
-        self.graph_panning = False
-        self.graph_canvas.bind("<MouseWheel>", self._graph_zoom)
-        self.graph_canvas.bind("<Button-3>", self._graph_pan_start)
-        self.graph_canvas.bind("<B3-Motion>", self._graph_pan_move)
-        self.graph_canvas.bind("<ButtonPress-1>", self._graph_node_press)
-        self.graph_canvas.bind("<B1-Motion>", self._graph_node_drag)
-        self.graph_canvas.bind("<Double-Button-1>", self._graph_node_open)
+        # --- 知识检测面板（第三个标签） ---
+        quiz_frame = ttk.Frame(self.right_notebook)
+        self.right_notebook.add(quiz_frame, text=self.T["tab_quiz"])
+
+        # 可滚动题目区：Canvas + 内嵌 Frame + 竖向 Scrollbar
+        quiz_canvas = tk.Canvas(quiz_frame, bg="#ffffff", relief=tk.FLAT, borderwidth=0,
+                                highlightthickness=0)
+        quiz_canvas.pack(side=tk.TOP, fill=tk.BOTH, expand=True, padx=4, pady=4)
+        quiz_scroll = ttk.Scrollbar(quiz_canvas, orient=tk.VERTICAL,
+                                    command=quiz_canvas.yview)
+        quiz_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        self.quiz_body = ttk.Frame(quiz_canvas)
+        self.quiz_body_id = quiz_canvas.create_window((0, 0), window=self.quiz_body, anchor="nw")
+        quiz_canvas.configure(yscrollcommand=quiz_scroll.set)
+        self.quiz_canvas = quiz_canvas
+        self.quiz_body.bind(
+            "<Configure>",
+            lambda e: quiz_canvas.configure(scrollregion=quiz_canvas.bbox("all")))
+        quiz_canvas.bind(
+            "<Configure>",
+            lambda e: quiz_canvas.itemconfig(self.quiz_body_id, width=e.width))
+        quiz_canvas.bind("<MouseWheel>",
+                         lambda e: quiz_canvas.yview_scroll(int(-1 * (e.delta / 120)), "units"))
+
+        self.quiz_hint = ttk.Label(quiz_frame, text=self.T["quiz_hint"],
+                                   foreground="#6b7280", wraplength=280, justify=tk.LEFT)
+        self.quiz_hint.pack(fill=tk.X, padx=6, pady=(0, 2))
+
+        # 底部两个按钮：左生成考题，右判卷
+        quiz_btn_row = ttk.Frame(quiz_frame)
+        quiz_btn_row.pack(fill=tk.X, padx=4, pady=4)
+        self.btn_gen_quiz = ttk.Button(quiz_btn_row, text=self.T["btn_gen_quiz"],
+                                       command=self._generate_quiz, style="Secondary.TButton")
+        self.btn_gen_quiz.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 2))
+        self.btn_grade_quiz = ttk.Button(quiz_btn_row, text=self.T["btn_grade_quiz"],
+                                         command=self._grade_quiz)
+        self.btn_grade_quiz.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(2, 0))
+        self.ui_refs["btn_gen_quiz"] = self.btn_gen_quiz
+        self.ui_refs["btn_grade_quiz"] = self.btn_grade_quiz
+
+        # 运行时状态
+        self.quiz_questions = []   # 解析后的题目列表
+        self.quiz_widgets = []     # 每道题的控件引用：dict(var=..., widgets=[...], result=...)
+        self.quiz_busy = False
         
         # ========== 底部状态栏 ==========
         self.status = ttk.Label(self.root, text="", style="Status.TLabel", anchor=tk.W)
@@ -965,7 +1217,7 @@ class CioNoteApp:
         view_menu.add_command(label=T["view_quick_switch"], command=self._quick_switch)
         view_menu.add_command(label=T["menu_toggle_sidebars"], accelerator="Ctrl+J",
                               command=self._toggle_sidebars)
-        view_menu.add_command(label=T["view_open_graph"], command=lambda: self.right_notebook.select(2))
+        view_menu.add_command(label=T["view_open_quiz"], command=lambda: self.right_notebook.select(2))
         view_menu.add_command(label=T["view_open_ai"], command=lambda: self.right_notebook.select(0))
         menubar.add_cascade(label=T["menu_view"], menu=view_menu)
         
@@ -1049,7 +1301,6 @@ class CioNoteApp:
         self.vault_path = path
         self._load_vault_tree()
         self._build_backlink_index()
-        self._build_graph()
         self._update_status(T["msg_vault_opened"].format(path))
     
     def _load_vault_tree(self):
@@ -1159,7 +1410,6 @@ class CioNoteApp:
             self._update_status(T["msg_saved"].format(os.path.basename(self.current_file)), 2000)
             self._load_vault_tree()
             self._build_backlink_index()
-            self._build_graph()
             self._update_backlinks_panel()
         except Exception as e:
             messagebox.showerror("Error", T["error_save"].format(str(e)))
@@ -1181,7 +1431,6 @@ class CioNoteApp:
         self._load_vault_tree()
         self._open_file(path)
         self._build_backlink_index()
-        self._build_graph()
     
     def _new_folder(self):
         """新建文件夹"""
@@ -1214,7 +1463,6 @@ class CioNoteApp:
             os.rename(path, new_path)
             self._load_vault_tree()
             self._build_backlink_index()
-            self._build_graph()
         except Exception as e:
             messagebox.showerror("Error", f"Rename failed: {str(e)}")
     
@@ -1237,7 +1485,6 @@ class CioNoteApp:
                 shutil.rmtree(path)
             self._load_vault_tree()
             self._build_backlink_index()
-            self._build_graph()
         except Exception as e:
             messagebox.showerror("Error", f"Delete failed: {str(e)}")
     
@@ -1269,7 +1516,6 @@ class CioNoteApp:
                 pass
         self._load_vault_tree()
         self._build_backlink_index()
-        self._build_graph()
         self._update_status(T["msg_imported"].format(count), timeout=2000)
     
     def _show_tree_menu(self, event):
@@ -1521,158 +1767,399 @@ class CioNoteApp:
         note_name = text[2:].strip()
         self._open_note_by_name(note_name)
     
-    # ==================== 知识图谱 ====================
-    def _build_graph(self):
-        """构建知识图谱"""
-        self.graph_canvas.delete("all")
-        self.graph_nodes = {}
-        self.graph_edges = []
-        
-        if not self.vault_path or not self.backlinks:
-            # 提示文字
-            w = self.graph_canvas.winfo_width()
-            h = self.graph_canvas.winfo_height()
-            self.graph_canvas.create_text(w//2, h//2, text="打开笔记库并添加双链后\n这里会显示知识图谱", justify=tk.CENTER, fill="#6b7280", font=("Microsoft YaHei UI", 11))
-            return
-        
-        # 收集所有节点
-        notes = list(self.backlinks.keys())
-        if not notes:
-            return
-        
-        # 初始化节点位置（随机布局）
-        w = self.graph_canvas.winfo_width() or 400
-        h = self.graph_canvas.winfo_height() or 400
-        cx, cy = w//2, h//2
-        for i, note in enumerate(notes):
-            angle = 2 * math.pi * i / len(notes)
-            r = 120 + random.random() * 40
-            x = cx + r * math.cos(angle)
-            y = cy + r * math.sin(angle)
-            # 节点大小根据被引用次数
-            size = 12 + len(self.backlinks[note]) * 2
-            self.graph_nodes[note] = {"x": x, "y": y, "size": size}
-        
-        # 收集边
-        current_name = os.path.basename(self.current_file)[:-3] if self.current_file else None
-        for note, links in self.backlinks.items():
-            for link in links:
-                self.graph_edges.append((link, note))
-        
-        # 简单力导向布局迭代
-        for _ in range(50):
-            # 斥力
-            for n1 in self.graph_nodes.values():
-                for n2 in self.graph_nodes.values():
-                    if n1 is n2:
-                        continue
-                    dx = n1["x"] - n2["x"]
-                    dy = n1["y"] - n2["y"]
-                    dist = max(math.sqrt(dx*dx + dy*dy), 1)
-                    force = 2000 / (dist * dist)
-                    n1["x"] += dx/dist * force
-                    n1["y"] += dy/dist * force
-            # 引力
-            for src, dst in self.graph_edges:
-                if src in self.graph_nodes and dst in self.graph_nodes:
-                    n1 = self.graph_nodes[src]
-                    n2 = self.graph_nodes[dst]
-                    dx = n2["x"] - n1["x"]
-                    dy = n2["y"] - n1["y"]
-                    dist = max(math.sqrt(dx*dx + dy*dy), 1)
-                    force = (dist - 80) * 0.05
-                    n1["x"] += dx/dist * force
-                    n1["y"] += dy/dist * force
-                    n2["x"] -= dx/dist * force
-                    n2["y"] -= dy/dist * force
-            # 中心引力
-            for n in self.graph_nodes.values():
-                dx = cx - n["x"]
-                dy = cy - n["y"]
-                n["x"] += dx * 0.01
-                n["y"] += dy * 0.01
-        
-        self._draw_graph()
-    
-    def _draw_graph(self):
-        """绘制图谱"""
-        self.graph_canvas.delete("all")
-        
-        # 绘制边
-        for src, dst in self.graph_edges:
-            if src in self.graph_nodes and dst in self.graph_nodes:
-                n1 = self.graph_nodes[src]
-                n2 = self.graph_nodes[dst]
-                x1 = n1["x"] + self.graph_pan_x
-                y1 = n1["y"] + self.graph_pan_y
-                x2 = n2["x"] + self.graph_pan_x
-                y2 = n2["y"] + self.graph_pan_y
-                self.graph_canvas.create_line(x1*self.graph_scale, y1*self.graph_scale, x2*self.graph_scale, y2*self.graph_scale, fill="#cbd5e1", width=1)
-        
-        # 绘制节点
-        current_name = os.path.basename(self.current_file)[:-3] if self.current_file else None
-        for name, node in self.graph_nodes.items():
-            x = (node["x"] + self.graph_pan_x) * self.graph_scale
-            y = (node["y"] + self.graph_pan_y) * self.graph_scale
-            r = node["size"] * self.graph_scale
-            if name == current_name:
-                fill = "#ef4444"
-                outline = "#b91c1c"
-            else:
-                fill = "#93c5fd"
-                outline = "#3b82f6"
-            self.graph_canvas.create_oval(x-r, y-r, x+r, y+r, fill=fill, outline=outline, width=2, tags=("node", name))
-            self.graph_canvas.create_text(x, y + r + 8, text=name, fill="#1e293b", font=("Microsoft YaHei UI", max(8, int(9*self.graph_scale))), tags=("node", name))
-    
-    def _graph_zoom(self, event):
-        if event.delta > 0:
-            self.graph_scale = min(self.graph_scale * 1.2, 3.0)
+    # ==================== 知识检测 ====================
+    def _set_quiz_busy(self, busy):
+        """出题/判卷期间锁住两个按钮，避免重复请求和结果串台。"""
+        self.quiz_busy = bool(busy)
+        state = tk.DISABLED if self.quiz_busy else tk.NORMAL
+        try:
+            self.btn_gen_quiz.config(state=state)
+            self.btn_grade_quiz.config(state=state)
+            self.quiz_canvas.config(cursor="watch" if self.quiz_busy else "")
+        except Exception:
+            pass
+
+    def _clear_quiz_widgets(self):
+        """清空上一轮题目；重新出题时调用。"""
+        for child in list(self.quiz_body.winfo_children()):
+            child.destroy()
+        self.quiz_questions = []
+        self.quiz_widgets = []
+        try:
+            self.quiz_canvas.yview_moveto(0)
+        except Exception:
+            pass
+
+    def _ai_json_request(self, system_prompt, user_prompt, timeout=300):
+        """非流式结构化 AI 请求：出题/判卷只要一个 JSON，避免逐题请求拖死界面。
+
+        复用用户在 AI 面板里选好的路由：本地 Ollama 或 OpenAI 兼容在线接口。
+        这里在后台线程里执行，所有 UI 更新都交给调用方用 _safe_after 排回主线程。
+        """
+        messages = [{"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt}]
+        if self.api_mode == "openai":
+            if not self.api_base or not self.api_model:
+                raise RuntimeError(self.T["quiz_no_llm"])
+            url = self.api_base.rstrip("/") + "/chat/completions"
+            payload = {"model": self.api_model, "messages": messages,
+                       "stream": False, "temperature": 0.2}
+            headers = {"Content-Type": "application/json"}
+            if self.api_key:
+                headers["Authorization"] = "Bearer " + self.api_key
+            req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"),
+                                         headers=headers)
+            _ai_log("知识检测请求在线API: %s  model=%s" % (url, self.api_model))
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                obj = json.loads(resp.read().decode("utf-8", "ignore"))
+            if obj.get("error"):
+                raise RuntimeError(str(obj["error"]))
+            choices = obj.get("choices") or []
+            if not choices:
+                raise RuntimeError("empty choices from online API")
+            content = choices[0].get("message", {}).get("content", "")
         else:
-            self.graph_scale = max(self.graph_scale / 1.2, 0.3)
-        self._draw_graph()
-    
-    def _graph_pan_start(self, event):
-        self.graph_panning = True
-        self.graph_pan_start_x = event.x
-        self.graph_pan_start_y = event.y
-        self.graph_pan_start_dx = self.graph_pan_x
-        self.graph_pan_start_dy = self.graph_pan_y
-    
-    def _graph_pan_move(self, event):
-        if self.graph_panning:
-            dx = (event.x - self.graph_pan_start_x) / self.graph_scale
-            dy = (event.y - self.graph_pan_start_y) / self.graph_scale
-            self.graph_pan_x = self.graph_pan_start_dx + dx
-            self.graph_pan_y = self.graph_pan_start_dy + dy
-            self._draw_graph()
-    
-    def _graph_node_press(self, event):
-        self.graph_panning = False
-        item = self.graph_canvas.find_closest(event.x, event.y)
-        tags = self.graph_canvas.gettags(item)
-        for tag in tags:
-            if tag in self.graph_nodes:
-                self.graph_dragging = tag
-                return
-        self.graph_dragging = None
-    
-    def _graph_node_drag(self, event):
-        if self.graph_dragging and self.graph_dragging in self.graph_nodes:
-            x = event.x / self.graph_scale - self.graph_pan_x
-            y = event.y / self.graph_scale - self.graph_pan_y
-            self.graph_nodes[self.graph_dragging]["x"] = x
-            self.graph_nodes[self.graph_dragging]["y"] = y
-            self._draw_graph()
-    
-    def _graph_node_open(self, event):
-        item = self.graph_canvas.find_closest(event.x, event.y)
-        tags = self.graph_canvas.gettags(item)
-        for tag in tags:
-            if tag in self.graph_nodes:
-                self._open_note_by_name(tag)
-                self.right_notebook.select(0)
-                return
-    
+            if not self.ollama_running:
+                self._check_ollama_running()
+            if not self.ollama_running:
+                raise RuntimeError((self.T["quiz_no_llm"] + " " +
+                                    (self.ollama_error or "")).strip())
+            host = getattr(self, "ollama_host", None) or _resolve_ollama_host()
+            url = host + "/api/chat"
+            payload = {"model": self.current_chat_model, "messages": messages,
+                       "stream": False, "format": "json",
+                       "options": {"temperature": 0.2}}
+            req = urllib.request.Request(
+                url, data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"})
+            _ai_log("知识检测请求Ollama: %s  model=%s" % (url, self.current_chat_model))
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                obj = json.loads(resp.read().decode("utf-8", "ignore"))
+            if obj.get("error"):
+                raise RuntimeError(str(obj["error"]))
+            content = obj.get("message", {}).get("content", "")
+        if not content:
+            raise RuntimeError("empty model response")
+        return _extract_json_object(content)
+
+    def _generate_quiz(self):
+        """根据当前打开的笔记生成 10-20 道题；不做逐题请求，防止模型冷启动卡死。"""
+        if self.quiz_busy:
+            return
+        if not self.current_file:
+            messagebox.showinfo("Info", self.T["quiz_no_note"])
+            return
+        content = self.editor.get("1.0", tk.END).strip()
+        if not content:
+            messagebox.showinfo("Info", self.T["quiz_no_note"])
+            return
+
+        count = _quiz_question_count(content)
+        single = max(3, int(count * 0.4))
+        fill = max(2, int(count * 0.3))
+        open_count = count - single - fill
+        breakdown = "%d/%d/%d" % (single, fill, open_count)
+
+        focus = ""
+        if self.memory_enabled:
+            focus = _format_mistake_focus(_load_mistakes(8))
+        note_title = os.path.basename(self.current_file)[:-3]
+        self.quiz_note_title = note_title
+
+        self._clear_quiz_widgets()
+        self._set_quiz_busy(True)
+        self.quiz_hint.config(text=self.T["quiz_generating"], foreground="#2563eb")
+        self._update_status(self.T["quiz_generating"])
+
+        lang_name = "Chinese" if self.lang == "zh" else "English"
+        system_prompt = (
+            "You are a careful quiz generator for personal notes. "
+            "Write every question and answer in " + lang_name + ". "
+            "Return ONLY a valid JSON object, no markdown fence, no explanation outside JSON. "
+            "Use this exact shape: "
+            '{"questions":[{"type":"single","question":"...","options":["...","...","...","..."],"answer":"A"},'
+            '{"type":"fill","question":"...","answer":"..."},'
+            '{"type":"open","question":"...","answer":"key points"}]}. '
+            "For single-choice questions give exactly 4 options and answer as A/B/C/D. "
+            "Fill-in answers must be short and unambiguous. "
+            "Open questions must be answerable from the note and include key points in answer. "
+            "Questions must come from THIS note; if previous weak points are provided, "
+            "cover them again in new wording."
+        )
+        user_prompt = (
+            "Note title: " + note_title + "\n"
+            "Generate exactly " + str(count) + " questions: " + str(single) +
+            " single-choice, " + str(fill) + " fill-in-the-blank, " +
+            str(open_count) + " open questions.\n"
+            "Previously missed points (new wording, do not copy verbatim):\n" +
+            (focus or "(none)") + "\n\nNote content:\n" + content[:12000]
+        )
+
+        def worker():
+            try:
+                obj = self._ai_json_request(system_prompt, user_prompt)
+                raw = obj.get("questions") or obj.get("quiz") or []
+                questions = _normalize_questions(raw, count)
+                if not questions:
+                    raise RuntimeError(self.T["quiz_empty"])
+                self._safe_after(self._finish_quiz_generation,
+                                 questions, note_title, breakdown)
+            except Exception as e:
+                _ai_log("生成考题失败: %r" % (e,))
+                self._safe_after(self._finish_quiz_error,
+                                 self.T["quiz_llm_error"].format(str(e)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _finish_quiz_generation(self, questions, note_title, breakdown):
+        self._render_quiz(questions)
+        self.quiz_note_title = note_title
+        message = self.T["quiz_generated"].format(len(questions), breakdown)
+        self.quiz_hint.config(text=message, foreground="#16a34a")
+        self._update_status(message)
+        self._set_quiz_busy(False)
+
+    def _finish_quiz_error(self, message):
+        self.quiz_hint.config(text=message, foreground="#dc2626")
+        self._update_status(message)
+        self._set_quiz_busy(False)
+
+    def _render_quiz(self, questions):
+        """把题型渲染成单选按钮 / 填空输入框 / 开放题文本框。"""
+        self._clear_quiz_widgets()
+        for index, question in enumerate(questions, 1):
+            qtype = question["type"]
+            type_label = self.T["quiz_type_" + qtype]
+            frame = ttk.LabelFrame(self.quiz_body, text="Q%d · %s" % (index, type_label))
+            frame.pack(fill=tk.X, padx=4, pady=4)
+
+            title = ttk.Label(frame, text="%d. [%s]" % (index, type_label),
+                              font=("Microsoft YaHei UI", 10, "bold"))
+            title.pack(anchor=tk.W, padx=6, pady=(4, 0))
+            q_label = ttk.Label(frame, text=question["question"], wraplength=250,
+                                justify=tk.LEFT)
+            q_label.pack(fill=tk.X, padx=6, pady=(2, 4))
+
+            if qtype == "single":
+                answer_var = tk.StringVar(value="")
+                for opt_index, option in enumerate(question["options"]):
+                    letter = chr(65 + opt_index)
+                    tk.Radiobutton(
+                        frame, text="%s. %s" % (letter, option),
+                        variable=answer_var, value=str(opt_index),
+                        bg="#ffffff", fg="#1a1a1a", anchor=tk.W, justify=tk.LEFT,
+                        wraplength=230, highlightthickness=0,
+                        activebackground="#ffffff", selectcolor="#f3f4f6"
+                    ).pack(anchor=tk.W, padx=18, pady=1)
+                answer_widget = answer_var
+            elif qtype == "fill":
+                answer_var = tk.StringVar(value="")
+                ttk.Entry(frame, textvariable=answer_var, width=34).pack(
+                    fill=tk.X, padx=18, pady=(2, 6))
+                answer_widget = answer_var
+            else:
+                text_widget = tk.Text(frame, height=3, wrap=tk.WORD,
+                                      font=("Microsoft YaHei UI", 10),
+                                      bg="#ffffff", fg="#1a1a1a",
+                                      relief=tk.SOLID, borderwidth=1)
+                text_widget.pack(fill=tk.X, padx=18, pady=(2, 6))
+                answer_widget = text_widget
+
+            result_label = ttk.Label(frame, text="", wraplength=250, justify=tk.LEFT)
+            result_label.pack(fill=tk.X, padx=6, pady=(0, 6))
+
+            self.quiz_questions.append(question)
+            self.quiz_widgets.append({
+                "type": qtype, "question": question["question"],
+                "options": question.get("options", []), "answer": question.get("answer", ""),
+                "input": answer_widget, "title": title,
+                "question_label": q_label, "result": result_label
+            })
+
+        self.quiz_body.update_idletasks()
+        try:
+            self.quiz_canvas.configure(scrollregion=self.quiz_canvas.bbox("all"))
+        except Exception:
+            pass
+
+    def _collect_quiz_answers(self):
+        answers = []
+        unanswered = 0
+        for index, widget in enumerate(self.quiz_widgets, 1):
+            if widget["type"] == "single":
+                choice = widget["input"].get()
+                user_answer = ""
+                answer_index = None
+                if choice.isdigit():
+                    answer_index = int(choice)
+                    if 0 <= answer_index < len(widget["options"]):
+                        user_answer = widget["options"][answer_index]
+                elif choice:
+                    user_answer = choice
+                    answer_index = _answer_to_index(choice, widget["options"])
+            elif widget["type"] == "fill":
+                user_answer = widget["input"].get().strip()
+                answer_index = None
+            else:
+                user_answer = widget["input"].get("1.0", tk.END).strip()
+                answer_index = None
+            if not user_answer:
+                unanswered += 1
+            answers.append({
+                "id": index, "type": widget["type"], "question": widget["question"],
+                "user_answer": user_answer, "answer_index": answer_index
+            })
+        if unanswered:
+            raise ValueError(self.T["quiz_answer_all"].format(unanswered))
+        return answers
+
+    def _grade_quiz(self):
+        """一次性把整卷交给模型判卷，正确标绿、错误标红并给出简短错因。"""
+        if self.quiz_busy:
+            return
+        if not self.quiz_widgets:
+            messagebox.showinfo("Info", self.T["quiz_empty"])
+            return
+        try:
+            answers = self._collect_quiz_answers()
+        except ValueError as e:
+            messagebox.showinfo("Info", str(e))
+            return
+
+        self._set_quiz_busy(True)
+        self.quiz_hint.config(text=self.T["quiz_grading"], foreground="#2563eb")
+        self._update_status(self.T["quiz_grading"])
+
+        lang_name = "Chinese" if self.lang == "zh" else "English"
+        system_prompt = (
+            "You are a strict but fair exam grader. Explain in " + lang_name + ". "
+            "Return ONLY a valid JSON object, no markdown fence: "
+            '{"results":[{"id":1,"correct":true,"explanation":"one short sentence"}]}. '
+            "Use one result per question id. Set correct to true or false. "
+            "For fill-in answers accept equivalent wording. For open questions judge "
+            "semantic similarity to the key points, not exact text. "
+            "When incorrect, explanation must say where the answer went wrong and "
+            "briefly restate the correct point. Keep each explanation under 60 words."
+        )
+        payload_questions = []
+        for index, widget in enumerate(self.quiz_widgets, 1):
+            item = {"id": index, "type": widget["type"],
+                    "question": widget["question"],
+                    "correct_answer": widget["answer"]}
+            if widget["type"] == "single":
+                item["options"] = widget["options"]
+            payload_questions.append(item)
+        user_prompt = (
+            "Grade this quiz. Note title: " +
+            str(getattr(self, "quiz_note_title", "")) + "\n" +
+            json.dumps({"questions": payload_questions, "answers": answers},
+                       ensure_ascii=False, indent=2)
+        )
+
+        def worker():
+            try:
+                obj = self._ai_json_request(system_prompt, user_prompt)
+                raw = obj.get("results") or obj.get("grading") or []
+                self._safe_after(self._finish_quiz_grading, answers, raw)
+            except Exception as e:
+                _ai_log("判卷失败: %r" % (e,))
+                self._safe_after(self._finish_grading_error,
+                                 self.T["quiz_llm_error"].format(str(e)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _normalize_grading_results(self, raw_results, answers):
+        """整理模型判卷结果；模型漏题时用本地精确比对兜底，保证界面能完整着色。"""
+        by_id = {}
+        for raw in raw_results or []:
+            if not isinstance(raw, dict):
+                continue
+            try:
+                qid = int(raw.get("id"))
+            except (TypeError, ValueError):
+                continue
+            if not 1 <= qid <= len(answers):
+                continue
+            value = raw.get("correct")
+            if isinstance(value, bool):
+                correct = value
+            else:
+                correct = str(value).strip().lower() in ("true", "yes", "1", "correct", "right")
+            by_id[qid] = {"correct": correct,
+                          "explanation": str(raw.get("explanation") or
+                                             raw.get("reason") or "").strip()}
+
+        results = []
+        for index, answer in enumerate(answers, 1):
+            if index in by_id:
+                results.append(by_id[index])
+                continue
+            widget = self.quiz_widgets[index - 1]
+            if answer["type"] == "single":
+                correct = (answer["answer_index"] == widget["answer"])
+            elif answer["type"] == "fill":
+                correct = bool(_norm_text(answer["user_answer"]) and
+                               _norm_text(answer["user_answer"]) == _norm_text(widget["answer"]))
+            else:
+                correct = False
+            fallback = ("本地精确比对：答案一致。" if correct else
+                        "模型未返回结果，本地精确比对未通过；开放题建议对照要点复核。")
+            results.append({"correct": correct, "explanation": fallback})
+        return results
+
+    def _display_correct_answer(self, widget):
+        if widget["type"] == "single":
+            index = widget["answer"]
+            if isinstance(index, int) and 0 <= index < len(widget["options"]):
+                return "%s. %s" % (chr(65 + index), widget["options"][index])
+        return str(widget["answer"] or "")
+
+    def _finish_quiz_grading(self, answers, raw_results):
+        results = self._normalize_grading_results(raw_results, answers)
+        wrong_entries = []
+        score = 0
+        for index, result in enumerate(results, 1):
+            widget = self.quiz_widgets[index - 1]
+            explanation = result.get("explanation", "")
+            if result.get("correct"):
+                score += 1
+                color = "#16a34a"
+                text = self.T["quiz_correct"]
+                if explanation:
+                    text += " — " + explanation
+            else:
+                color = "#dc2626"
+                text = self.T["quiz_wrong"] + self._display_correct_answer(widget)
+                if explanation:
+                    text += "\n" + explanation
+                wrong_entries.append({
+                    "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    "note": getattr(self, "quiz_note_title", ""),
+                    "type": widget["type"],
+                    "question": widget["question"],
+                    "user_answer": answers[index - 1]["user_answer"],
+                    "correct_answer": self._display_correct_answer(widget),
+                    "explanation": explanation
+                })
+            widget["title"].config(foreground=color)
+            widget["question_label"].config(foreground=color)
+            widget["result"].config(text=text, foreground=color)
+
+        message = self.T["quiz_result"].format(score, len(results))
+        if wrong_entries and self.memory_enabled:
+            saved = _append_mistakes(wrong_entries)
+            if saved:
+                message += " | " + self.T["quiz_saved_mistakes"].format(saved)
+        self.quiz_hint.config(text=message,
+                              foreground="#16a34a" if score == len(results) else "#dc2626")
+        self._update_status(message)
+        self._set_quiz_busy(False)
+
+    def _finish_grading_error(self, message):
+        self.quiz_hint.config(text=message, foreground="#dc2626")
+        self._update_status(message)
+        self._set_quiz_busy(False)
+
     # ==================== AI聊天功能 ====================
     def _refresh_ollama_status(self):
         """刷新Ollama连接状态与模型列表"""
