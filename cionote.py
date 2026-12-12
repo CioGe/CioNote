@@ -1149,17 +1149,36 @@ class CioNoteApp:
         quiz_frame = ttk.Frame(self.right_notebook)
         self.right_notebook.add(quiz_frame, text=self.T["tab_quiz"])
 
-        # 可滚动题目区：Canvas + 内嵌 Frame + 竖向 Scrollbar
-        quiz_canvas = tk.Canvas(quiz_frame, bg="#ffffff", relief=tk.FLAT, borderwidth=0,
-                                highlightthickness=0)
-        quiz_canvas.pack(side=tk.TOP, fill=tk.BOTH, expand=True, padx=4, pady=4)
-        quiz_scroll = ttk.Scrollbar(quiz_canvas, orient=tk.VERTICAL,
+        # 底部提示与两个按钮先 pack，始终固定在面板下方不被题目挤出可视区
+        self.quiz_hint = ttk.Label(quiz_frame, text=self.T["quiz_hint"],
+                                   foreground="#6b7280", wraplength=280, justify=tk.LEFT)
+        self.quiz_hint.pack(side=tk.BOTTOM, fill=tk.X, padx=6, pady=(0, 2))
+
+        quiz_btn_row = ttk.Frame(quiz_frame)
+        quiz_btn_row.pack(side=tk.BOTTOM, fill=tk.X, padx=4, pady=4)
+
+        # 可滚动题目区：Frame(Canvas + 独立 Scrollbar)。
+        # 旧结构把 Scrollbar pack 进 Canvas 内部，内容宽度又占满整个 Canvas，
+        # 结果滑块被内容压住、后面的题目滚不出来。这里改成标准兄弟布局。
+        quiz_scroll_frame = ttk.Frame(quiz_frame)
+        quiz_scroll_frame.pack(side=tk.TOP, fill=tk.BOTH, expand=True,
+                               padx=(4, 0), pady=(4, 0))
+
+        quiz_canvas = tk.Canvas(quiz_scroll_frame, bg="#ffffff", relief=tk.FLAT,
+                                borderwidth=0, highlightthickness=0)
+        quiz_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+        quiz_scroll = ttk.Scrollbar(quiz_scroll_frame, orient=tk.VERTICAL,
                                     command=quiz_canvas.yview)
         quiz_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        self.quiz_scrollbar = quiz_scroll
+
         self.quiz_body = ttk.Frame(quiz_canvas)
-        self.quiz_body_id = quiz_canvas.create_window((0, 0), window=self.quiz_body, anchor="nw")
+        self.quiz_body_id = quiz_canvas.create_window((0, 0), window=self.quiz_body,
+                                                      anchor="nw")
         quiz_canvas.configure(yscrollcommand=quiz_scroll.set)
         self.quiz_canvas = quiz_canvas
+
         self.quiz_body.bind(
             "<Configure>",
             lambda e: quiz_canvas.configure(scrollregion=quiz_canvas.bbox("all")))
@@ -1168,14 +1187,6 @@ class CioNoteApp:
             lambda e: quiz_canvas.itemconfig(self.quiz_body_id, width=e.width))
         quiz_canvas.bind("<MouseWheel>",
                          lambda e: quiz_canvas.yview_scroll(int(-1 * (e.delta / 120)), "units"))
-
-        self.quiz_hint = ttk.Label(quiz_frame, text=self.T["quiz_hint"],
-                                   foreground="#6b7280", wraplength=280, justify=tk.LEFT)
-        self.quiz_hint.pack(fill=tk.X, padx=6, pady=(0, 2))
-
-        # 底部两个按钮：左生成考题，右判卷
-        quiz_btn_row = ttk.Frame(quiz_frame)
-        quiz_btn_row.pack(fill=tk.X, padx=4, pady=4)
         self.btn_gen_quiz = ttk.Button(quiz_btn_row, text=self.T["btn_gen_quiz"],
                                        command=self._generate_quiz, style="Secondary.TButton")
         self.btn_gen_quiz.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 2))
@@ -1951,6 +1962,36 @@ class CioNoteApp:
         self._update_status(message)
         self._set_quiz_busy(False)
 
+    def _bind_quiz_mousewheel(self, widget):
+        """把滚轮事件绑到题目区所有子控件上。
+
+        Tk 的绑定不会像网页 DOM 那样从父控件冒泡，所以只绑 Canvas 时，
+        鼠标停在题目文字/选项/输入框上滚轮是无效的。这里递归绑定整棵控件树。
+        """
+        def on_wheel(event):
+            try:
+                if getattr(event, "delta", 0):
+                    step = -1 if event.delta > 0 else 1
+                elif getattr(event, "num", None) == 4:
+                    step = -1
+                elif getattr(event, "num", None) == 5:
+                    step = 1
+                else:
+                    return None
+                self.quiz_canvas.yview_scroll(step, "units")
+            except Exception:
+                pass
+            return "break"
+
+        for child in widget.winfo_children():
+            self._bind_quiz_mousewheel(child)
+        try:
+            widget.bind("<MouseWheel>", on_wheel)
+            widget.bind("<Button-4>", on_wheel)
+            widget.bind("<Button-5>", on_wheel)
+        except Exception:
+            pass
+
     def _render_quiz(self, questions):
         """把题型渲染成单选按钮 / 填空输入框 / 开放题文本框。"""
         self._clear_quiz_widgets()
@@ -2006,8 +2047,10 @@ class CioNoteApp:
         self.quiz_body.update_idletasks()
         try:
             self.quiz_canvas.configure(scrollregion=self.quiz_canvas.bbox("all"))
+            self.quiz_canvas.yview_moveto(0)
         except Exception:
             pass
+        self._bind_quiz_mousewheel(self.quiz_body)
 
     def _collect_quiz_answers(self):
         answers = []
